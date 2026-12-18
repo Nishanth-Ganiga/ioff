@@ -1,9 +1,12 @@
 import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getSession } from "../lib/auth";
-import { loadPlayers, savePlayers, processImage, getManagerId, setManagerId, countryCounts, MAX_PER_CLUB, MAX_PER_COUNTRY } from "../lib/players";
-import { getClubInfo } from "../lib/clubs";
+import { fetchClub, setClubManager } from "../lib/clubs";
+import { MAX_PER_CLUB, MAX_PER_COUNTRY, countryCounts, deletePlayer, listPlayers, processImage, savePlayer } from "../lib/players";
+import { uploadImage } from "../lib/storage";
 import { getCountry, flagUrl } from "../lib/countries";
+import { useLoad } from "../lib/useLoad";
+import { ErrorNote, Loading } from "./Status";
 import CountrySelect from "./CountrySelect";
 
 const EMPTY = { name: "", photo: "", country: "", jerseyName: "", jerseyNumber: "", isManager: false };
@@ -11,56 +14,56 @@ const EMPTY = { name: "", photo: "", country: "", jerseyName: "", jerseyNumber: 
 export default function PlayerRegistration() {
   const session = getSession();
   const club = session.clubId;
-  const clubName = getClubInfo(club)?.name || session.name;
-  const [players, setPlayers] = useState(() => loadPlayers(club));
-  const [managerId, setManager] = useState(() => getManagerId(club));
+  const { data, error: loadError, loading, reload } = useLoad(async () => {
+    const [c, players, counts] = await Promise.all([fetchClub(club), listPlayers(club), countryCounts()]);
+    return { clubName: c.name, managerId: c.manager_player_id, players, counts };
+  });
   const [form, setForm] = useState(EMPTY);
   const [editId, setEditId] = useState(null);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
+  const [busy, setBusy] = useState(false);
   const fileRef = useRef(null);
   const formRef = useRef(null);
 
-  const clubFull = players.length >= MAX_PER_CLUB && !editId;
-  const counts = countryCounts(editId);
+  if (loading && !data) return <div className="portal"><Loading /></div>;
+  if (loadError) return <div className="portal"><ErrorNote error={loadError} onRetry={reload} /></div>;
+  const { clubName, managerId, players, counts: rawCounts } = data;
 
-  const commit = (next) => { setPlayers(next); savePlayers(club, next); };
+  // when editing, the player's own current country doesn't count against the limit
+  const editing = players.find((p) => p.id === editId);
+  const counts = { ...rawCounts };
+  if (editing) counts[editing.country] = Math.max(0, (counts[editing.country] || 0) - 1);
+  const clubFull = players.length >= MAX_PER_CLUB && !editId;
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
   const onFile = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    try { setForm({ ...form, photo: await processImage(f) }); setError(""); }
-    catch (err) { setError(err.message); }
+    try { setForm({ ...form, photo: await processImage(f) }); setError(""); } catch (err) { setError(err.message); }
   };
-
   const reset = () => { setForm(EMPTY); setEditId(null); setError(""); if (fileRef.current) fileRef.current.value = ""; };
+  const flash = (m) => { setSaved(m); setTimeout(() => setSaved(""), 3000); };
 
-  const submit = (e) => {
+  const submit = async (e) => {
     e.preventDefault();
     if (clubFull) return setError(`${clubName} already has ${MAX_PER_CLUB} players — the maximum per club.`);
     if (!form.photo) return setError("Please upload the player's picture wearing the club jersey.");
     const num = Number(form.jerseyNumber);
     if (!Number.isInteger(num) || num < 0 || num > 99) return setError("Jersey number must be a whole number from 0 to 99.");
     if (players.some((p) => p.jerseyNumber === num && p.id !== editId)) return setError(`Jersey number ${num} is already taken by another player.`);
-
     if ((counts[form.country] || 0) >= MAX_PER_COUNTRY) return setError(`${getCountry(form.country)?.name} already has ${MAX_PER_COUNTRY} players registered in IOFF — the maximum per country.`);
 
-    const { isManager, ...rest } = form;
-    const player = { ...rest, name: form.name.trim(), jerseyName: form.jerseyName.trim().toUpperCase(), jerseyNumber: num };
-    const id = editId || crypto.randomUUID();
-    const setMgr = (on) => { const next = on ? id : managerId === id ? null : managerId; setManagerId(club, next); setManager(next); };
-    if (editId) {
-      commit(players.map((p) => (p.id === editId ? { ...p, ...player } : p)));
-      setMgr(isManager);
-      setSaved(`${player.name} updated.`);
-    } else {
-      commit([...players, { ...player, id }]);
-      setMgr(isManager);
-      setSaved(`${player.name} registered.`);
-    }
-    reset();
-    setTimeout(() => setSaved(""), 3000);
+    setBusy(true); setError("");
+    try {
+      const photo = await uploadImage("player-photos", club, form.photo);
+      const p = await savePlayer(club, { name: form.name.trim(), country: form.country, jerseyName: form.jerseyName.trim().toUpperCase(), jerseyNumber: num, photo }, editId);
+      if (form.isManager && managerId !== p.id) await setClubManager(club, p.id);
+      else if (!form.isManager && managerId === p.id) await setClubManager(club, null);
+      flash(`${p.name} ${editId ? "updated" : "registered"}.`);
+      reset(); reload();
+    } catch (err) { setError(err.message); }
+    setBusy(false);
   };
 
   const edit = (p) => {
@@ -69,12 +72,12 @@ export default function PlayerRegistration() {
     formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const remove = (p) => {
+  const remove = async (p) => {
     if (!window.confirm(`Remove ${p.name} from ${clubName}?`)) return;
-    commit(players.filter((x) => x.id !== p.id));
-    if (managerId === p.id) { setManagerId(club, null); setManager(null); }
-    if (editId === p.id) reset();
+    try { await deletePlayer(p.id); if (editId === p.id) reset(); reload(); } catch (err) { setError(err.message); }
   };
+
+  const other = managerId && managerId !== editId ? players.find((x) => x.id === managerId) : null;
 
   return (
     <div className="portal">
@@ -114,19 +117,14 @@ export default function PlayerRegistration() {
             </label>
           </div>
 
-          {(() => {
-            const other = managerId && managerId !== editId ? players.find((x) => x.id === managerId) : null;
-            return (
-              <label className={`mgr-check ${other ? "disabled" : ""}`}>
-                <input type="checkbox" disabled={!!other} checked={form.isManager} onChange={(e) => setForm({ ...form, isManager: e.target.checked })} />
-                <span>This player is me — the club manager{other && <em> (manager is already {other.name})</em>}</span>
-              </label>
-            );
-          })()}
+          <label className={`mgr-check ${other ? "disabled" : ""}`}>
+            <input type="checkbox" disabled={!!other} checked={form.isManager} onChange={(e) => setForm({ ...form, isManager: e.target.checked })} />
+            <span>This player is me — the club manager{other && <em> (manager is already {other.name})</em>}</span>
+          </label>
 
           {error && <p className="login-msg" role="alert">{error}</p>}
           <div className="form-actions">
-            <button className="btn btn-gold" disabled={clubFull}>{editId ? "Save changes" : "Register player"}</button>
+            <button className="btn btn-gold" disabled={clubFull || busy}>{busy ? "Saving…" : editId ? "Save changes" : "Register player"}</button>
             {editId && <button type="button" className="btn btn-ghost" onClick={reset}>Cancel</button>}
           </div>
           <AnimatePresence>{saved && <motion.p className="login-msg ok" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>{saved}</motion.p>}</AnimatePresence>

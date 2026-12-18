@@ -1,9 +1,6 @@
-// Stadium rules (set by IOFF):
-//  L1: build for 20,000 credits.
-//  L2: after 100 matches, costs 100,000.   L3: after 300 matches, costs 300,000.
-//  L4: after 500 matches, costs 500,000.   L5: after 10,000 matches, free.
-// "Matches" = matches played at the stadium since it was built. Stored locally for now; move to Supabase later.
-import { addEntry, getBalance } from "./credits";
+// Stadium rules live in the database (stadium_rules table + build_or_upgrade_stadium function).
+// The numbers below are only for DISPLAY and must match schema.sql.
+import { supabase } from "./supabase";
 
 export const STADIUM_LEVELS = [
   { level: 1, cost: 20000, matches: 0, perk: "Your club's first home ground." },
@@ -14,25 +11,32 @@ export const STADIUM_LEVELS = [
 ];
 export const MAX_LEVEL = STADIUM_LEVELS.length;
 
-const key = (club) => `ioff-stadium:${club}`;
+const fromRow = (r) => (r ? { level: r.level, matches: r.matches, name: r.name || "", venue: r.venue || "", photo: r.photo_url || "" } : { level: 0, matches: 0, name: "", venue: "", photo: "" });
 
-export function getStadium(club) {
-  try { return { level: 0, matches: 0, ...JSON.parse(localStorage.getItem(key(club))) }; } catch { return { level: 0, matches: 0 }; }
+export async function getStadium(clubId) {
+  const { data, error } = await supabase.from("stadiums").select("*").eq("club_id", clubId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return fromRow(data);
 }
-const save = (club, s) => localStorage.setItem(key(club), JSON.stringify(s));
+
+// { [clubId]: stadium } — admin
+export async function getAllStadiums() {
+  const { data, error } = await supabase.from("stadiums").select("*");
+  if (error) throw new Error(error.message);
+  return Object.fromEntries(data.map((r) => [r.club_id, fromRow(r)]));
+}
 
 export const nextLevelInfo = (s) => (s.level >= MAX_LEVEL ? null : STADIUM_LEVELS[s.level]);
 
-// Why the next build/upgrade is not possible right now (null = possible).
-export function blockReason(club) {
-  const s = getStadium(club), next = nextLevelInfo(s);
+// Why the next build/upgrade isn't possible (null = possible). The database re-checks everything.
+export function blockReason(s, balance) {
+  const next = nextLevelInfo(s);
   if (!next) return "Maximum level reached.";
   if (s.level > 0 && s.matches < next.matches) return `Needs ${next.matches.toLocaleString("en-US")} matches — ${(next.matches - s.matches).toLocaleString("en-US")} to go.`;
-  if (getBalance(club) < next.cost) return `Not enough credits — ${(next.cost - getBalance(club)).toLocaleString("en-US")} more needed.`;
+  if (balance < next.cost) return `Not enough credits — ${(next.cost - balance).toLocaleString("en-US")} more needed.`;
   return null;
 }
 
-// Building Level 1 needs the stadium's picture, name and venue.
 export function detailsError(d) {
   if (!d?.photo) return "Please add a stadium picture.";
   if (!d?.name?.trim()) return "Please enter the stadium name.";
@@ -40,28 +44,19 @@ export function detailsError(d) {
   return null;
 }
 
-export function saveDetails(club, d) {
-  save(club, { ...getStadium(club), name: d.name.trim(), venue: d.venue.trim(), photo: d.photo });
+export async function buildOrUpgrade(d) {
+  const { data, error } = await supabase.rpc("build_or_upgrade_stadium", { p_name: d.name, p_venue: d.venue, p_photo: d.photo });
+  if (error) return { ok: false, message: error.message };
+  return { ok: true, level: data, message: data === 1 ? "Stadium built!" : `Stadium upgraded to Level ${data}!` };
 }
 
-export function buildOrUpgrade(club, details) {
-  const cur = getStadium(club);
-  if (cur.level === 0) { const e = detailsError(details); if (e) return { ok: false, message: e }; }
-  const reason = blockReason(club);
-  if (reason) return { ok: false, message: reason };
-  const s = getStadium(club), next = nextLevelInfo(s);
-  if (next.cost > 0 && !addEntry(club, -next.cost, s.level === 0 ? "Built Level 1 stadium" : `Upgraded stadium to Level ${next.level}`)) return { ok: false, message: "Not enough credits." };
-  save(club, { ...s, ...(s.level === 0 ? { name: details.name.trim(), venue: details.venue.trim(), photo: details.photo } : {}), level: next.level });
-  return { ok: true, level: next.level, message: s.level === 0 ? "Stadium built!" : `Stadium upgraded to Level ${next.level}!` };
+export async function saveDetails(d) {
+  const { error } = await supabase.rpc("update_stadium_details", { p_name: d.name, p_venue: d.venue, p_photo: d.photo });
+  if (error) throw new Error(error.message);
 }
 
-// To be called by the referee's result flow when a match is played at this stadium.
-export function recordMatch(club, n = 1) {
-  const s = getStadium(club);
-  if (s.level > 0) save(club, { ...s, matches: s.matches + n });
-}
-
-// Admin correction.
-export function setMatches(club, n) {
-  save(club, { ...getStadium(club), matches: Math.max(0, Math.floor(n) || 0) });
+// Admin correction of the match count.
+export async function setMatches(clubId, n) {
+  const { error } = await supabase.rpc("admin_set_stadium_matches", { p_club: clubId, p_matches: Math.max(0, Math.floor(n) || 0) });
+  if (error) throw new Error(error.message);
 }

@@ -1,34 +1,46 @@
-// TEMPORARY demo auth — credentials are hard-coded and visible in the browser bundle.
-// Replace with Supabase before going live:
-//   const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-const DEMO_USERS = [
-  { role: "admin", username: "Admin", password: "Admin", name: "Administrator" },
-  { role: "club", uid: "IOFF-C-001", username: "RealMadrid", password: "RealMadrid", name: "Real Madrid" },
-  { role: "club", uid: "IOFF-C-002", username: "FCBarcelona", password: "FCBarcelona", name: "FC Barcelona" },
-  { role: "referee", uid: "IOFF-R-001", username: "Referee", password: "Referee", name: "Referee" },
-  { role: "club", uid: "IOFF-C-003", username: "Club", password: "Club", name: "Demo Club" },
-];
-const KEY = "ioff-session";
+// Supabase authentication. The role comes from the `profiles` table (admin / manager / referee).
+// The site calls a manager "club" in the UI.
+import { supabase } from "./supabase";
 
-// Every club (IOFF-C-xxx) and referee (IOFF-R-xxx) has a unique permanent ID. Users can sign in with username or ID.
-// Clubs known to the federation (derived from club accounts for now; will be a Supabase table).
-export const CLUBS = DEMO_USERS.filter((u) => u.role === "club").map((u) => ({ id: u.username.replace(/\s+/g, "").toLowerCase(), uid: u.uid, name: u.name }));
-const norm = (s) => s.replace(/\s+/g, "").toLowerCase();
+const ROLE_MAP = { admin: "admin", manager: "club", referee: "referee" };
+const LABEL = { admin: "an Admin", club: "a Club Manager", referee: "a Referee" };
+let current = null;
+let lastProblem = "";
 
+async function loadProfile() {
+  const { data: { session } = {} } = await supabase.auth.getSession();
+  if (!session) { current = null; return null; }
+  lastProblem = "";
+  const { data: p, error: pe } = await supabase.from("profiles").select("role, display_name, club_id, uid").eq("id", session.user.id).maybeSingle();
+  if (pe) lastProblem = pe.message;
+  if (!p) { current = null; return null; }
+  let club = null;
+  if (p.club_id) ({ data: club } = await supabase.from("clubs").select("id, uid, name").eq("id", p.club_id).maybeSingle());
+  current = {
+    role: ROLE_MAP[p.role], email: session.user.email, displayName: p.display_name,
+    name: club?.name || p.display_name, uid: club?.uid || p.uid || null, clubId: p.club_id,
+  };
+  return current;
+}
+
+export const initAuth = loadProfile;
+export const getSession = () => current;
+
+async function finishLogin(role) {
+  const s = await loadProfile();
+  if (!s) { await supabase.auth.signOut(); return { ok: false, message: lastProblem ? `Could not read your IOFF role: ${lastProblem}` : "This login has no IOFF role yet. Please contact IOFF." }; }
+  if (s.role !== role) { await signOut(); return { ok: false, message: `This email is not ${LABEL[role]} account. Use the correct tab.` }; }
+  return { ok: true, role, message: "Signed in successfully." };
+}
+
+// Email + password (all roles)
 export async function signIn({ role, email, password }) {
-  await new Promise((r) => setTimeout(r, 500));
-  const u = DEMO_USERS.find((x) => x.role === role && (norm(x.username) === norm(email) || (x.uid && norm(x.uid) === norm(email))) && x.password.replace(/\s+/g, "") === password.replace(/\s+/g, ""));
-  if (u) {
-    sessionStorage.setItem(KEY, JSON.stringify({ role, email: u.username, name: u.name, uid: u.uid, clubId: norm(u.username) }));
-    return { ok: true, role, message: "Signed in successfully." };
-  }
-  return { ok: false, message: "Invalid username or password for this account type." };
+  const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+  if (error) return { ok: false, message: "Invalid email or password." };
+  return finishLogin(role);
 }
 
-export function getSession() {
-  try { return JSON.parse(sessionStorage.getItem(KEY)); } catch { return null; }
-}
-
-export function signOut() {
-  sessionStorage.removeItem(KEY);
+export async function signOut() {
+  await supabase.auth.signOut();
+  current = null;
 }

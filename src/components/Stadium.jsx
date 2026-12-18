@@ -2,6 +2,9 @@ import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getSession } from "../lib/auth";
 import { formatCredits, getBalance } from "../lib/credits";
+import { uploadImage } from "../lib/storage";
+import { useLoad } from "../lib/useLoad";
+import { ErrorNote, Loading } from "./Status";
 import { processImage } from "../lib/players";
 import { MAX_LEVEL, STADIUM_LEVELS, blockReason, buildOrUpgrade, detailsError, getStadium, nextLevelInfo, saveDetails } from "../lib/stadium";
 
@@ -26,30 +29,49 @@ export function StadiumArt({ level }) {
 export default function Stadium() {
   const session = getSession();
   const club = session.clubId;
-  const [, force] = useState(0);
   const [msg, setMsg] = useState(null);
-  const s = getStadium(club);
+  const { data, error: loadError, loading, reload } = useLoad(async () => {
+    const [stadium, balance] = await Promise.all([getStadium(club), getBalance(club)]);
+    return { stadium, balance };
+  });
+  if (loading && !data) return <div className="portal"><Loading /></div>;
+  if (loadError) return <div className="portal"><ErrorNote error={loadError} onRetry={reload} /></div>;
+  return <StadiumView key={data.stadium.level} s={data.stadium} bal={data.balance} reload={reload} msg={msg} setMsg={setMsg} />;
+}
+
+function StadiumView({ s, bal, reload, msg, setMsg }) {
+  const [busy, setBusy] = useState(false);
   const [d, setD] = useState({ name: s.name || "", venue: s.venue || "", photo: s.photo || "" });
   const fileRef = useRef(null);
+  const next = nextLevelInfo(s);
+  const reason = blockReason(s, bal);
+  const pct = next && s.level > 0 ? Math.min(100, (s.matches / next.matches) * 100) : s.level ? 100 : 0;
+
   const onFile = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     try { setD({ ...d, photo: await processImage(f, 1000) }); setMsg(null); } catch (err) { setMsg({ ok: false, message: err.message }); }
   };
-  const saveInfo = () => {
+  const photoUrl = () => uploadImage("stadium-photos", getSession().clubId, d.photo);
+  const saveInfo = async () => {
     const e = detailsError(d);
     if (e) return setMsg({ ok: false, message: e });
-    saveDetails(club, d); setMsg({ ok: true, message: "Stadium details saved." }); force((n) => n + 1);
+    setBusy(true);
+    try { await saveDetails({ ...d, photo: await photoUrl() }); setMsg({ ok: true, message: "Stadium details saved." }); reload(); }
+    catch (err) { setMsg({ ok: false, message: err.message }); }
+    setBusy(false);
   };
-  const next = nextLevelInfo(s);
-  const reason = blockReason(club);
-  const bal = getBalance(club);
-  const pct = next && s.level > 0 ? Math.min(100, (s.matches / next.matches) * 100) : s.level ? 100 : 0;
-
-  const act = () => {
+  const act = async () => {
+    if (s.level === 0) { const e = detailsError(d); if (e) return setMsg({ ok: false, message: e }); }
     const label = s.level === 0 ? `Build a Level 1 stadium for ${formatCredits(next.cost)} credits?` : `Upgrade to Level ${next.level} for ${next.cost ? formatCredits(next.cost) + " credits" : "free"}?`;
     if (!window.confirm(label)) return;
-    setMsg(buildOrUpgrade(club, d)); force((n) => n + 1);
+    setBusy(true);
+    try {
+      const photo = s.level === 0 ? await photoUrl() : d.photo;
+      const res = await buildOrUpgrade({ ...d, photo });
+      setMsg(res); if (res.ok) reload();
+    } catch (err) { setMsg({ ok: false, message: err.message }); }
+    setBusy(false);
   };
 
   return (
@@ -82,7 +104,7 @@ export default function Stadium() {
             </div>
             <label>Stadium name<input value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} maxLength={60} placeholder="e.g. Santiago Bernabéu" /></label>
             <label>Stadium venue<input value={d.venue} onChange={(e) => setD({ ...d, venue: e.target.value })} maxLength={80} placeholder="e.g. Madrid, Spain" /></label>
-            {s.level > 0 && <button type="button" className="btn btn-ghost" onClick={saveInfo}>Save details</button>}
+            {s.level > 0 && <button type="button" className="btn btn-ghost" onClick={saveInfo} disabled={busy}>Save details</button>}
           </div>
 
           {next ? (
@@ -93,7 +115,7 @@ export default function Stadium() {
                   <span>{s.matches.toLocaleString("en-US")} / {next.matches.toLocaleString("en-US")} matches</span>
                 </div>
               )}
-              <button className="btn btn-gold submit" onClick={act} disabled={!!reason} style={{ width: "100%", justifyContent: "center", marginTop: 14 }}>
+              <button className="btn btn-gold submit" onClick={act} disabled={!!reason || busy} style={{ width: "100%", justifyContent: "center", marginTop: 14 }}>
                 {s.level === 0 ? `Build Level 1 Stadium — ${formatCredits(next.cost)} credits` : `Upgrade to Level ${next.level} — ${next.cost ? formatCredits(next.cost) + " credits" : "Free"}`}
               </button>
               {reason && <p className="field-note" style={{ margin: "10px 0 0" }}>{reason}</p>}
